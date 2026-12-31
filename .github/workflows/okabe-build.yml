@@ -1,0 +1,70 @@
+name: okabe-build
+
+# Started by hand only. No secrets, no caches. The APK comes out unsigned.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  VERSION: "1.7.5"
+  UPSTREAM: https://github.com/FossifyOrg/Voice-Recorder.git
+  UPSTREAM_SHA: 73fa718d201e0c07344505d281cc9bc71a65a8b5
+  WRAPPER_SHA256: 621008afc4f5d59357fcf06ffa644dd5aade5e091bdc363742710445f73cdaf8
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Get this repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Get the source at the audited commit
+        run: |
+          git init -q work
+          git -C work fetch -q --depth 1 "$UPSTREAM" "$UPSTREAM_SHA"
+          git -C work checkout -q FETCH_HEAD
+          test "$(git -C work rev-parse HEAD)" = "$UPSTREAM_SHA"
+          grep -qx "VERSION_NAME=$VERSION" work/gradle.properties
+          echo "$WRAPPER_SHA256  work/gradle/wrapper/gradle-wrapper.jar" | sha256sum -c -
+
+      - name: Apply the Okabe patch
+        run: |
+          python3 -I okabe/patch.py work
+          git -C work diff --stat -- . ':!app/src/main/res/values-*'
+
+      - name: Set up Java 17
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Build
+        working-directory: work
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          ./gradlew --no-daemon --no-build-cache :app:assembleFossRelease --stacktrace
+
+      - name: Check the JitPack files against the recorded hashes
+        run: |
+          cd ~/.gradle/caches/modules-2/files-2.1
+          find com.github.* org.fossify -type f \( -name '*.jar' -o -name '*.aar' \) | sort | xargs sha256sum | awk '{n=split($2,p,"/"); print $1"  "p[n]}' | LC_ALL=C sort -u -k2 | tee /tmp/jitpack.txt
+          diff "$GITHUB_WORKSPACE/okabe/jitpack.sha256" /tmp/jitpack.txt
+
+      - name: Check the APK
+        run: |
+          mkdir out
+          cp work/app/build/outputs/apk/foss/release/*.apk "out/Voice-Recorder-$VERSION-okabe-unsigned.apk"
+          python3 -I okabe/check.py "$(ls out/*.apk)" "$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)"
+          cd out && sha256sum *.apk | tee SHA256SUMS.txt
+
+      - name: Keep the unsigned APK
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: voice-recorder-unsigned
+          path: out/
+          retention-days: 30
